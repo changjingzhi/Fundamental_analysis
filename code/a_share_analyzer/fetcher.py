@@ -80,21 +80,123 @@ def scode(code):
 
 # ---------------- 行情 ----------------
 
+def tencent_quote(code):
+    """腾讯行情兜底：东财 push2 限流时使用，字段映射到东财口径。"""
+    import urllib.request
+    tc = scode(code).lower()  # SH601872 -> sh601872
+    req = urllib.request.Request(
+        f"https://qt.gtimg.cn/q={tc}",
+        headers={"User-Agent": UA["User-Agent"], "Referer": "https://gu.qq.com"})
+    raw = urllib.request.urlopen(req, timeout=20).read().decode("gbk", "ignore")
+    if '="' not in raw:
+        raise RuntimeError(f"腾讯行情无数据: {tc}")
+    b = raw.strip().split('="')[1].rstrip('";').split("~")
+
+    def _f(i):
+        try:
+            return float(b[i])
+        except (ValueError, IndexError):
+            return None
+
+    price, prev, pb = _f(3), _f(4), _f(46)
+    return {
+        "f43": price,                    # 现价
+        "f44": _f(33),                   # 最高
+        "f45": _f(34),                   # 最低
+        "f46": _f(5),                    # 今开
+        "f47": _f(6),                    # 成交量(手)
+        "f48": (_f(37) or 0) * 1e4,      # 成交额(元)，腾讯给万元
+        "f57": b[1],                     # 名称
+        "f58": b[1],
+        "f60": prev,                     # 昨收
+        "f92": (price / pb) if (pb and price) else None,  # 每股净资产(反推)
+        "f116": (_f(45) or 0) * 1e8,     # 总市值(元)，腾讯给亿元
+        "f117": (_f(44) or 0) * 1e8,     # 流通市值
+        "f162": _f(52),                  # 动态 PE
+        "f167": pb,                      # PB
+        "f168": _f(38),                  # 换手率
+        "f169": _f(31),                  # 涨跌额
+        "f170": _f(32),                  # 涨跌幅
+        "_source": "tencent",
+    }
+
+
 def quote(code):
-    """实时行情快照。"""
+    """实时行情快照（东财优先，限流时自动回退腾讯）。"""
     fields = "f43,f44,f45,f46,f47,f48,f50,f51,f52,f57,f58,f60,f62,f84,f85,f92,f116,f117,f162,f167,f168,f169,f170,f171,f173,f184,f185,f186,f187,f188,f189,f190"
     url = f"https://push2.eastmoney.com/api/qt/stock/get?secid={secid(code)}&invt=2&fltt=2&fields={fields}"
-    return _get(url).get("data")
+    try:
+        data = _get(url).get("data")
+        if data:
+            return data
+    except Exception:  # noqa: BLE001
+        pass
+    return tencent_quote(code)
+
+
+
+def _to_tc_date(s):
+    return f"{s[:4]}-{s[4:6]}-{s[6:8]}" if len(s) == 8 and s.isdigit() else s
+
+
+def kline_tencent(code, fqt=1, beg="19900101", end="20500101"):
+    """腾讯日线兜底：连续向前翻页，返回东财格式 klines（日期,开,收,高,低,量,...）。"""
+    import urllib.request
+    from datetime import datetime, timedelta
+
+    tc = scode(code).lower()
+    key = "qfqday" if fqt == 1 else "day"
+    suffix = ",qfq" if fqt == 1 else ""
+    beg_d = _to_tc_date(beg)
+    cur_end = "2050-01-01" if end >= "20500101" else _to_tc_date(end)
+    rows = {}
+    for _ in range(20):
+        param = f"{tc},day,1900-01-01,{cur_end},640{suffix}"
+        url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={param}"
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": UA["User-Agent"], "Referer": "https://gu.qq.com"})
+            d = json.loads(urllib.request.urlopen(req, timeout=25).read().decode("utf-8"))
+            node = (d.get("data") or {}).get(tc)
+            if not isinstance(node, dict):
+                break
+            arr = node.get(key) or node.get("day") or []
+            if not arr:
+                break
+            for r in arr:
+                rows[r[0]] = r
+            first_date = arr[0][0]
+            if first_date <= beg_d:
+                break
+            cur_end = (datetime.strptime(first_date, "%Y-%m-%d")
+                       - timedelta(days=1)).strftime("%Y-%m-%d")
+        except Exception:  # noqa: BLE001
+            break
+    out = []
+    for dt in sorted(rows):
+        if dt < beg_d:
+            continue
+        r = rows[dt]
+        out.append(",".join([r[0], r[1], r[2], r[3], r[4], r[5],
+                             "0", "0", "0", "0", "0"]))
+    return out
 
 
 def kline(code, fqt=1, beg="19900101", end="20500101"):
-    """日 K 线。fqt=1 前复权 / 0 不复权。返回原始字符串列表。"""
+    """日 K 线。fqt=1 前复权 / 0 不复权。返回原始字符串列表（东财失败自动回退腾讯）。"""
     fields2 = "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
     url = (f"https://push2his.eastmoney.com/api/qt/stock/kline/get?secid={secid(code)}"
            f"&fields1=f1,f2,f3,f4,f5,f6&fields2={fields2}&klt=101&fqt={fqt}"
            f"&beg={beg}&end={end}")
-    data = _get(url).get("data")
-    return data.get("klines") if data else []
+    try:
+        data = _get(url).get("data")
+        ks = data.get("klines") if data else None
+        if ks:
+            return ks
+    except Exception:  # noqa: BLE001
+        pass
+    return kline_tencent(code, fqt, beg, end)
+
 
 
 # ---------------- F10 ----------------
